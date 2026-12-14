@@ -1,59 +1,89 @@
+
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
-import requests
+from playwright.sync_api import sync_playwright
+
+# --------------------------------------------------
+# CONFIGURATION
+# --------------------------------------------------
 
 BASE_URL = "https://www.reservix.de"
+
 CONFIG_PATH = Path("events.json")
 STATE_PATH = Path("state.json")
+
 TIMEZONE = ZoneInfo("Europe/Berlin")
 
 MAX_EVENTS_TO_MONITOR = 2
-PAGE_SIZE = 150
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/130.0.0.0 Safari/537.36"
-    ),
-    "Accept-Language": "de-DE,de;q=0.9,en;q=0.8",
-}
+BROWSER_TIMEOUT = 60000
+PAGE_WAIT_SECONDS = 5
 
+USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:162.0) "
+    "Gecko/20100101 Firefox/162.0"
+)
+
+
+# --------------------------------------------------
+# TELEGRAM
+# --------------------------------------------------
 
 def telegram_send(message: str) -> None:
     """Send a Telegram notification."""
+
     if not TOKEN or not CHAT_ID:
         raise RuntimeError(
-            "Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID "
-            "environment variables."
+            "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID."
         )
 
-    response = requests.post(
-        f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-        json={"chat_id": CHAT_ID, "text": message},
-        timeout=20,
+    import urllib.request
+    import urllib.error
+
+    url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+
+    payload = json.dumps({
+        "chat_id": CHAT_ID,
+        "text": message,
+    }).encode("utf-8")
+
+    request = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+        },
+        method="POST",
     )
-    response.raise_for_status()
 
-    payload = response.json()
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            result = json.loads(response.read().decode("utf-8"))
 
-    if not payload.get("ok"):
+        if not result.get("ok"):
+            raise RuntimeError(f"Telegram error: {result}")
+
+    except Exception as exc:
         raise RuntimeError(
-            f"Telegram API returned an error: {payload}"
-        )
+            f"Could not send Telegram notification: {exc}"
+        ) from exc
 
+
+# --------------------------------------------------
+# JSON / STATE
+# --------------------------------------------------
 
 def read_json(path: Path, default):
-    """Read JSON file."""
     if not path.exists():
         return default
 
@@ -61,10 +91,32 @@ def read_json(path: Path, default):
         return json.load(file)
 
 
+def save_state(state: dict) -> None:
+    """Atomically save monitoring state."""
+
+    temporary_path = STATE_PATH.with_suffix(".tmp")
+
+    with temporary_path.open("w", encoding="utf-8") as file:
+        json.dump(
+            state,
+            file,
+            ensure_ascii=False,
+            indent=2,
+        )
+        file.write("\n")
+
+    temporary_path.replace(STATE_PATH)
+
+
+# --------------------------------------------------
+# EVENT SELECTION
+# --------------------------------------------------
+
 def get_event_datetime(event: dict) -> datetime:
-    """Determine event date and time."""
+
     event_date = datetime.strptime(
-        event["date"], "%Y-%m-%d"
+        event["date"],
+        "%Y-%m-%d",
     ).date()
 
     title = event.get("title", "")
@@ -91,15 +143,13 @@ def get_event_datetime(event: dict) -> datetime:
 
 
 def get_upcoming_events(events):
-    """Return next configured upcoming events."""
+
     now = datetime.now(TIMEZONE)
     upcoming = []
 
     for event in events:
-        if not isinstance(event, dict):
-            continue
 
-        if not event.get("date"):
+        if not isinstance(event, dict):
             continue
 
         try:
@@ -118,125 +168,196 @@ def get_upcoming_events(events):
     ]
 
 
-def get_booked_count(event: dict) -> int:
-    """
-    Count unavailable seats from the Reservix seating map.
+# --------------------------------------------------
+# RESERVIX / PLAYWRIGHT
+# --------------------------------------------------
 
-    Unavailable does not necessarily mean confirmed purchases.
+def get_booked_count(page, event: dict) -> int:
     """
+    Retrieve the seating map using a real browser session.
+
+    'Unavailable' means free=False.
+    It does not necessarily mean confirmed purchases.
+    """
+
     event_id = str(event["event_id"]).removeprefix("e")
     map_id = str(event["map_id"])
 
-    event_url = event.get("event_url") or event.get("url")
-
-    if not event_url:
-        raise RuntimeError(
-            f"Missing event URL for event {event_id}"
-        )
-
-    session = requests.Session()
-    session.headers.update(HEADERS)
-
-    page = session.get(event_url, timeout=25)
-    page.raise_for_status()
-
-    endpoint = (
-        f"{BASE_URL}/ajax/seating-map/{map_id}/seat/{event_id}"
+    event_url = (
+        event.get("event_url")
+        or event.get("url")
     )
 
-    unavailable_seats = []
-    total_results = None
-    page_number = 0
+    if not event_url:
+        raise RuntimeError("Missing event URL.")
 
-    while True:
-        response = session.get(
-            endpoint,
-            params={
-                "page": page_number,
-                "pageSize": PAGE_SIZE,
-            },
-            headers={
-                "Referer": event_url,
-                "X-Requested-With": "XMLHttpRequest",
-                "Accept": (
-                    "application/json, text/javascript, "
-                    "*/*; q=0.01"
-                ),
-            },
-            timeout=25,
+    if not event_url.startswith(BASE_URL + "/"):
+        raise RuntimeError("Invalid Reservix event URL.")
+
+    api_url = (
+        f"{BASE_URL}/ajax/seating-map/"
+        f"{map_id}/seat/{event_id}"
+    )
+
+    print("Opening event page...")
+
+    response = page.goto(
+        event_url,
+        wait_until="domcontentloaded",
+        timeout=BROWSER_TIMEOUT,
+    )
+
+    if response is None:
+        raise RuntimeError("Event page returned no response.")
+
+    print("Event page HTTP:", response.status)
+
+    if response.status != 200:
+        raise RuntimeError(
+            f"Event page returned HTTP {response.status}"
         )
 
-        response.raise_for_status()
+    page.wait_for_timeout(PAGE_WAIT_SECONDS * 1000)
 
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise RuntimeError(
-                f"Invalid seating-map JSON for event {event_id}"
-            ) from exc
+    print("Fetching seating map...")
 
-        seats = payload.get("data")
+    result = page.evaluate(
+        """
+        async (url) => {
+            const response = await fetch(url, {
+                method: "GET",
+                credentials: "same-origin",
+                headers: {
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Accept": "application/json, text/javascript, */*; q=0.01"
+                }
+            });
 
-        if not isinstance(seats, list):
-            raise RuntimeError(
-                f"Unexpected seating-map response "
-                f"for event {event_id}"
-            )
+            return {
+                status: response.status,
+                contentType: response.headers.get("content-type"),
+                text: await response.text()
+            };
+        }
+        """,
+        api_url,
+    )
 
-        if total_results is None:
-            total_results = payload.get("totalResults")
+    status = result["status"]
 
-        print(
-            f"  Page {page_number}: "
-            f"{len(seats)} seats received"
+    print("Seating API HTTP:", status)
+
+    if status != 200:
+        raise RuntimeError(
+            f"Seating API returned HTTP {status}: "
+            f"{result['text'][:200]}"
         )
 
-        for seat in seats:
-            if (
-                isinstance(seat, dict)
-                and seat.get("free") is False
-            ):
-                unavailable_seats.append(seat)
+    try:
+        payload = json.loads(result["text"])
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError(
+            "Reservix did not return valid seating-map JSON. "
+            f"Content-Type: {result.get('contentType')}. "
+            f"Response: {result['text'][:200]}"
+        ) from exc
 
-        if total_results is None:
-            if len(seats) < PAGE_SIZE:
-                break
-        elif (page_number + 1) * PAGE_SIZE >= total_results:
-            break
+    seats = payload.get("data")
 
-        if not seats:
-            break
-
-        page_number += 1
-
-    print(f"  Total seats: {total_results}")
-    print(f"  Unavailable seats: {len(unavailable_seats)}")
-
-    if unavailable_seats:
-        print("  Unavailable seat details:")
-
-        for seat in unavailable_seats:
-            print(
-                f"    Row {seat.get('row')} "
-                f"- Seat {seat.get('seat')}"
-            )
-
-    return len(unavailable_seats)
-
-
-def save_state(state: dict) -> None:
-    """Save state.json."""
-    with STATE_PATH.open("w", encoding="utf-8") as file:
-        json.dump(
-            state,
-            file,
-            ensure_ascii=False,
-            indent=2,
+    if not isinstance(seats, list):
+        raise RuntimeError(
+            "Unexpected seating-map response: missing data list."
         )
-        file.write("\n")
 
+    total_results = payload.get("totalResults")
+
+    if (
+        isinstance(total_results, int)
+        and total_results > len(seats)
+    ):
+        raise RuntimeError(
+            f"Incomplete seating map: received {len(seats)} "
+            f"of {total_results} seats."
+        )
+
+    unavailable = sum(
+        1
+        for seat in seats
+        if isinstance(seat, dict)
+        and seat.get("free") is False
+    )
+
+    return unavailable
+
+
+# --------------------------------------------------
+# ERROR / RECOVERY NOTIFICATIONS
+# --------------------------------------------------
+
+def notify_event_error(
+    state: dict,
+    state_key: str,
+    event: dict,
+    error: Exception,
+):
+    """Notify only once while an error remains ongoing."""
+
+    errors = state.setdefault("_monitor_errors", {})
+
+    if state_key in errors:
+        print("Error already reported. No duplicate alert.")
+        return
+
+    message = (
+        "⚠️ RESERVIX MONITOR ERROR\n\n"
+        f"Event: {event.get('title', state_key)}\n"
+        f"Event ID: {event.get('event_id')}\n"
+        f"Error: {error}\n\n"
+        "Seat availability could not be checked."
+    )
+
+    telegram_send(message)
+
+    errors[state_key] = {
+        "error": str(error),
+        "notified_at": datetime.now(TIMEZONE).isoformat(),
+    }
+
+    save_state(state)
+
+
+def notify_event_recovery(
+    state: dict,
+    state_key: str,
+    event: dict,
+):
+    """Notify when a previously failing event works again."""
+
+    errors = state.setdefault("_monitor_errors", {})
+
+    if state_key not in errors:
+        return
+
+    message = (
+        "✅ RESERVIX MONITOR RECOVERED\n\n"
+        f"Event: {event.get('title', state_key)}\n"
+        f"Event ID: {event.get('event_id')}\n\n"
+        "Seat availability monitoring is working again."
+    )
+
+    telegram_send(message)
+
+    del errors[state_key]
+
+    save_state(state)
+
+
+# --------------------------------------------------
+# MAIN
+# --------------------------------------------------
 
 def main():
+
     config = read_json(CONFIG_PATH, [])
     state = read_json(STATE_PATH, {})
 
@@ -255,6 +376,7 @@ def main():
     print(
         f"Current German time: {datetime.now(TIMEZONE)}"
     )
+
     print(f"Events loaded: {len(config)}")
     print(f"Events selected: {len(events)}")
 
@@ -268,158 +390,195 @@ def main():
             f"{event['date']} | {event['title']}"
         )
 
-    changed = False
-    alerts = []
+    successful_checks = 0
+    failed_checks = 0
+    alerts_sent = 0
 
-    for event in events:
-        event_url = event.get("event_url") or event.get("url")
+    with sync_playwright() as playwright:
 
-        required_fields = (
-            "event_id",
-            "map_id",
-            "title",
-            "date",
+        browser = playwright.firefox.launch(
+            headless=True,
         )
 
-        missing = [
-            field
-            for field in required_fields
-            if not event.get(field)
-        ]
-
-        if not event_url:
-            missing.append("event_url")
-
-        if missing:
-            print(
-                f"Skipping invalid event: "
-                f"missing {', '.join(missing)}"
-            )
-            continue
-
-        event_id = str(
-            event["event_id"]
-        ).removeprefix("e")
-
-        title = event["title"]
-        state_key = f"{event_id}-{title}"
-
-        print(f"\nChecking: {title}")
-
-        try:
-            current = get_booked_count(event)
-
-        except Exception as exc:
-            print(
-                f"ERROR checking event {event_id}: {exc}",
-                file=sys.stderr,
-            )
-            continue
-
-        print(
-            f"Current unavailable seats: {current}"
+        context = browser.new_context(
+            user_agent=USER_AGENT,
+            locale="en-US",
+            timezone_id="Europe/Berlin",
         )
 
-        # Migrate existing numeric-only state key.
-        if state_key not in state and event_id in state:
-            state[state_key] = state[event_id]
-            del state[event_id]
-            changed = True
+        page = context.new_page()
 
-        previous = state.get(state_key)
+        page.set_default_timeout(BROWSER_TIMEOUT)
 
-        if previous is None:
-            state[state_key] = current
-            changed = True
+        for event in events:
 
-            print(
-                "Initial baseline saved. "
-                "No notification sent."
+            event_id = str(
+                event.get("event_id", "")
+            ).removeprefix("e")
+
+            required_fields = (
+                "event_id",
+                "map_id",
+                "title",
+                "date",
             )
-            continue
 
-        try:
-            previous = int(previous)
-        except (ValueError, TypeError):
-            print(
-                f"Invalid previous count for {state_key}. "
-                "Keeping existing baseline."
-            )
-            continue
+            missing = [
+                field
+                for field in required_fields
+                if not event.get(field)
+            ]
 
-        print(f"Previous unavailable seats: {previous}")
+            if not (event.get("event_url") or event.get("url")):
+                missing.append("event_url")
 
-        if current > previous:
-            difference = current - previous
-
-            alerts.append(
-                (
-                    state_key,
-                    current,
-                    previous,
-                    title,
-                    difference,
+            if missing:
+                print(
+                    f"Skipping invalid event: "
+                    f"{', '.join(missing)}"
                 )
-            )
+                failed_checks += 1
+                continue
 
-            print(f"Increase detected: +{difference}")
+            title = event["title"]
+            state_key = f"{event_id}-{title}"
 
-        elif current < previous:
-            print(
-                f"Decrease detected: "
-                f"-{previous - current}"
-            )
+            print(f"\nChecking: {title}")
 
-        if current != previous:
-            state[state_key] = current
-            changed = True
+            try:
+                current = get_booked_count(page, event)
 
-    # Send notifications before saving state.
-    failed_notifications = []
+                print(f"Unavailable seats: {current}")
 
-    for (
-        state_key,
-        current,
-        previous,
-        title,
-        difference,
-    ) in alerts:
+                previous = state.get(state_key)
 
-        message = (
-            f"{title}\n"
-            f"Unavailable seats: {current}\n"
-            f"Increase: +{difference}"
+                # Migrate old numeric-only state keys.
+                if previous is None and event_id in state:
+                    previous = state[event_id]
+                    state[state_key] = previous
+                    del state[event_id]
+
+                if previous is None:
+                    state[state_key] = current
+
+                    save_state(state)
+
+                    print(
+                        "Initial baseline saved. "
+                        "No notification sent."
+                    )
+
+                else:
+                    try:
+                        previous = int(previous)
+                    except (ValueError, TypeError):
+                        raise RuntimeError(
+                            f"Invalid previous count: {previous}"
+                        )
+
+                    if current > previous:
+
+                        message = (
+                            f"{title}\n"
+                            f"Unavailable seats: {current}\n"
+                            f"Previously: {previous}\n"
+                            f"Change: +{current - previous}"
+                        )
+
+                        telegram_send(message)
+
+                        alerts_sent += 1
+
+                        print(
+                            "Telegram seat-change notification sent."
+                        )
+
+                    if current != previous:
+                        state[state_key] = current
+                        save_state(state)
+
+                notify_event_recovery(
+                    state,
+                    state_key,
+                    event,
+                )
+
+                successful_checks += 1
+
+            except Exception as exc:
+
+                failed_checks += 1
+
+                print(
+                    f"ERROR checking event {event_id}: {exc}",
+                    file=sys.stderr,
+                )
+
+                try:
+                    notify_event_error(
+                        state,
+                        state_key,
+                        event,
+                        exc,
+                    )
+
+                except Exception as telegram_exc:
+                    print(
+                        f"ERROR sending failure notification: "
+                        f"{telegram_exc}",
+                        file=sys.stderr,
+                    )
+
+        browser.close()
+
+    print("\n--------------------------------")
+    print("MONITORING SUMMARY")
+    print("--------------------------------")
+
+    print(f"Successful checks: {successful_checks}")
+    print(f"Failed checks: {failed_checks}")
+    print(f"Seat alerts sent: {alerts_sent}")
+
+    if failed_checks:
+        print(
+            "\nWARNING: Some events could not be monitored.",
+            file=sys.stderr,
         )
 
-        try:
-            telegram_send(message)
-            print(
-                f"Telegram notification sent: {title}"
-            )
+    if successful_checks == 0:
+        raise RuntimeError(
+            "No events were successfully monitored."
+        )
 
-        except Exception as exc:
-            print(
-                f"ERROR sending Telegram notification: {exc}",
-                file=sys.stderr,
-            )
+    print("\nMonitoring finished.")
 
-            state[state_key] = previous
-            failed_notifications.append(state_key)
 
-    if changed:
-        save_state(state)
-        print("\nState saved to state.json.")
-
-    print(
-        f"\nFinished. "
-        f"Alerts sent: "
-        f"{len(alerts) - len(failed_notifications)}"
-    )
-
+# --------------------------------------------------
+# ENTRY POINT
+# --------------------------------------------------
 
 if __name__ == "__main__":
+
     try:
         main()
+
     except Exception as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+
+        print(
+            f"FATAL MONITOR ERROR: {exc}",
+            file=sys.stderr,
+        )
+
+        try:
+            telegram_send(
+                "🚨 RESERVIX MONITOR FATAL ERROR\n\n"
+                f"{exc}\n\n"
+                "The monitoring run could not complete."
+            )
+        except Exception as telegram_exc:
+            print(
+                f"Telegram notification failed: {telegram_exc}",
+                file=sys.stderr,
+            )
+
         sys.exit(1)
