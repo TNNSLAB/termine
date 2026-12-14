@@ -14,6 +14,7 @@ STATE_PATH = Path("state.json")
 TIMEZONE = ZoneInfo("Europe/Berlin")
 
 MAX_EVENTS_TO_MONITOR = 2
+PAGE_SIZE = 150
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
@@ -52,7 +53,7 @@ def telegram_send(message: str) -> None:
 
 
 def read_json(path: Path, default):
-    """Read a JSON file, returning a default if it does not exist."""
+    """Read JSON file."""
     if not path.exists():
         return default
 
@@ -61,7 +62,7 @@ def read_json(path: Path, default):
 
 
 def get_event_datetime(event: dict) -> datetime:
-    """Determine an event's local date and time."""
+    """Determine event date and time."""
     event_date = datetime.strptime(
         event["date"], "%Y-%m-%d"
     ).date()
@@ -90,7 +91,7 @@ def get_event_datetime(event: dict) -> datetime:
 
 
 def get_upcoming_events(events):
-    """Return the next configured upcoming events."""
+    """Return next configured upcoming events."""
     now = datetime.now(TIMEZONE)
     upcoming = []
 
@@ -119,7 +120,7 @@ def get_upcoming_events(events):
 
 def get_booked_count(event: dict) -> int:
     """
-    Count unavailable seats according to Reservix.
+    Count unavailable seats from the Reservix seating map.
 
     Unavailable does not necessarily mean confirmed purchases.
     """
@@ -143,42 +144,88 @@ def get_booked_count(event: dict) -> int:
         f"{BASE_URL}/ajax/seating-map/{map_id}/seat/{event_id}"
     )
 
-    response = session.get(
-        endpoint,
-        headers={
-            "Referer": event_url,
-            "X-Requested-With": "XMLHttpRequest",
-            "Accept": "application/json, text/javascript, */*; q=0.01",
-        },
-        timeout=25,
-    )
+    unavailable_seats = []
+    total_results = None
+    page_number = 0
 
-    response.raise_for_status()
-
-    try:
-        payload = response.json()
-    except ValueError as exc:
-        raise RuntimeError(
-            f"Invalid seating-map JSON for event {event_id}"
-        ) from exc
-
-    seats = payload.get("data")
-
-    if not isinstance(seats, list):
-        raise RuntimeError(
-            f"Unexpected seating-map response for event {event_id}"
+    while True:
+        response = session.get(
+            endpoint,
+            params={
+                "page": page_number,
+                "pageSize": PAGE_SIZE,
+            },
+            headers={
+                "Referer": event_url,
+                "X-Requested-With": "XMLHttpRequest",
+                "Accept": (
+                    "application/json, text/javascript, "
+                    "*/*; q=0.01"
+                ),
+            },
+            timeout=25,
         )
 
-    return sum(
-        1
-        for seat in seats
-        if isinstance(seat, dict)
-        and seat.get("free") is False
-    )
+        response.raise_for_status()
+
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Invalid seating-map JSON for event {event_id}"
+            ) from exc
+
+        seats = payload.get("data")
+
+        if not isinstance(seats, list):
+            raise RuntimeError(
+                f"Unexpected seating-map response "
+                f"for event {event_id}"
+            )
+
+        if total_results is None:
+            total_results = payload.get("totalResults")
+
+        print(
+            f"  Page {page_number}: "
+            f"{len(seats)} seats received"
+        )
+
+        for seat in seats:
+            if (
+                isinstance(seat, dict)
+                and seat.get("free") is False
+            ):
+                unavailable_seats.append(seat)
+
+        if total_results is None:
+            if len(seats) < PAGE_SIZE:
+                break
+        elif (page_number + 1) * PAGE_SIZE >= total_results:
+            break
+
+        if not seats:
+            break
+
+        page_number += 1
+
+    print(f"  Total seats: {total_results}")
+    print(f"  Unavailable seats: {len(unavailable_seats)}")
+
+    if unavailable_seats:
+        print("  Unavailable seat details:")
+
+        for seat in unavailable_seats:
+            print(
+                f"    Row {seat.get('row')} "
+                f"- Seat {seat.get('seat')}"
+            )
+
+    return len(unavailable_seats)
 
 
 def save_state(state: dict) -> None:
-    """Save state.json in a readable format."""
+    """Save state.json."""
     with STATE_PATH.open("w", encoding="utf-8") as file:
         json.dump(
             state,
@@ -205,15 +252,15 @@ def main():
 
     events = get_upcoming_events(config)
 
+    print(
+        f"Current German time: {datetime.now(TIMEZONE)}"
+    )
+    print(f"Events loaded: {len(config)}")
+    print(f"Events selected: {len(events)}")
+
     if not events:
         print("No upcoming events.")
         return
-
-    events = get_upcoming_events(config)
-
-    print(f"Current German time: {datetime.now(TIMEZONE)}")
-    print(f"Events loaded: {len(config)}")
-    print(f"Events selected: {len(events)}")
 
     for event in events:
         print(
@@ -259,9 +306,9 @@ def main():
 
         print(f"\nChecking: {title}")
 
-        # Retrieve the current count.
         try:
             current = get_booked_count(event)
+
         except Exception as exc:
             print(
                 f"ERROR checking event {event_id}: {exc}",
@@ -270,10 +317,10 @@ def main():
             continue
 
         print(
-            f"Unavailable seats: {current}"
+            f"Current unavailable seats: {current}"
         )
 
-        # Migrate an existing numeric-only key.
+        # Migrate existing numeric-only state key.
         if state_key not in state and event_id in state:
             state[state_key] = state[event_id]
             del state[event_id]
@@ -282,14 +329,13 @@ def main():
         previous = state.get(state_key)
 
         if previous is None:
-            # First observation: save baseline without notification.
             state[state_key] = current
             changed = True
 
             print(
-                "Initial baseline saved. No notification sent."
+                "Initial baseline saved. "
+                "No notification sent."
             )
-
             continue
 
         try:
@@ -297,13 +343,31 @@ def main():
         except (ValueError, TypeError):
             print(
                 f"Invalid previous count for {state_key}. "
-                "Skipping update to avoid losing the baseline."
+                "Keeping existing baseline."
             )
             continue
 
+        print(f"Previous unavailable seats: {previous}")
+
         if current > previous:
+            difference = current - previous
+
             alerts.append(
-                (state_key, current, previous, title)
+                (
+                    state_key,
+                    current,
+                    previous,
+                    title,
+                    difference,
+                )
+            )
+
+            print(f"Increase detected: +{difference}")
+
+        elif current < previous:
+            print(
+                f"Decrease detected: "
+                f"-{previous - current}"
             )
 
         if current != previous:
@@ -311,25 +375,34 @@ def main():
             changed = True
 
     # Send notifications before saving state.
-    # Failed notifications retain the old count for retry.
     failed_notifications = []
 
-    for state_key, current, previous, title in alerts:
+    for (
+        state_key,
+        current,
+        previous,
+        title,
+        difference,
+    ) in alerts:
+
         message = (
             f"{title}\n"
-            f"Sold:{current}"
+            f"Unavailable seats: {current}\n"
+            f"Increase: +{difference}"
         )
 
         try:
             telegram_send(message)
-            print(f"Telegram notification sent: {title}")
+            print(
+                f"Telegram notification sent: {title}"
+            )
+
         except Exception as exc:
             print(
                 f"ERROR sending Telegram notification: {exc}",
                 file=sys.stderr,
             )
 
-            # Restore the previous value so it can be retried.
             state[state_key] = previous
             failed_notifications.append(state_key)
 
@@ -339,7 +412,8 @@ def main():
 
     print(
         f"\nFinished. "
-        f"Alerts sent: {len(alerts) - len(failed_notifications)}"
+        f"Alerts sent: "
+        f"{len(alerts) - len(failed_notifications)}"
     )
 
 
