@@ -209,15 +209,17 @@ def main():
         print("No upcoming events.")
         return
 
+    events = get_upcoming_events(config)
+
     print(f"Current German time: {datetime.now(TIMEZONE)}")
     print(f"Events loaded: {len(config)}")
     print(f"Events selected: {len(events)}")
 
-for event in events:
-    print(
-        f"SELECTED: {event['event_id']} | "
-        f"{event['date']} | {event['title']}"
-    )
+    for event in events:
+        print(
+            f"SELECTED: {event['event_id']} | "
+            f"{event['date']} | {event['title']}"
+        )
 
     changed = False
     alerts = []
