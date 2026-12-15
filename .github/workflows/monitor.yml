@@ -3,7 +3,7 @@ name: Reservix Ticket Monitor
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "*/13 * * * *"
       timezone: "Europe/Berlin"
 
   workflow_dispatch:
